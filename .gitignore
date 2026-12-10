@@ -102,3 +102,4 @@ scripts/pilot_scoring_v3_reference_v2.py
 scripts/18_run_scoring_v3_reference_pilot.sh
 
 .env.teacher_standin
+.env.judge_8047
