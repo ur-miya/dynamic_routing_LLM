@@ -1,511 +1,95 @@
-# Dynamic Routing for LLM Distillation
-
-This repository contains code for experiments on dynamic routing between a large teacher LLM and a compact distilled student, including hybrid routing, gain-aware escalation, and a student refresh stage driven by teacher-beneficial examples.
+# Comparative Research of Offline, Online, and Cascading Routing Approaches as a Mechanism for the Dynamic Distillation of Knowledge between LLMs
 
 ## Overview
 
-This project studies how to route user queries between a strong teacher model and a smaller distilled student in order to maximize answer quality under a budget on teacher calls, measured by Teacher Call Rate (TCR). The framework combines teacher–student knowledge distillation with several routing strategies and extends routing from a static inference-time decision to a mechanism for identifying student failure regions and supporting targeted student improvement.
-
-The current implementation consists of two connected stages:
-
-- **Phase 1: static routing**
-  - Train and evaluate routing policies on top of a fixed distilled student.
-  - Compare hand-crafted, uncertainty-based, IRT-based, and hybrid routers under a quality–cost trade-off.
-
-- **Phase 2: gain-aware refresh**
-  - Introduce a delta-margin routing target based on the expected teacher-over-student gain.
-  - Use high-gain teacher-beneficial examples to refresh the student and recalibrate the hybrid router.
+This project investigates how to choose between a small model (student) and a more powerful but expensive model (teacher) for each query, given that the proportion of queries directed to the teacher must be limited by a budget (10, 20, 30, 50, and 80% of queries). Three decision-making approaches are compared: pre-generation, post-student response, and a combination of the two. Quality is evaluated by an automated judge. The primary metric is the gain over random mixing: how much higher the quality is compared to the straight line between “always student” and “always teacher” for the same proportion of teacher responses. In addition to quality, response time and the number of teacher tokens are also measured.
 
 ## Models and Data
 
-### Teacher
+| Component | What is used |
+|---|---|
+| Student | Qwen3-1.7B |
+| Teacher | Qwen3-32B (vLLM) |
+| Teacher replacement | Qwen3.8-27b (vLLM), used for cost estimation and the online pilot |
+| Judge | LLM judge, evaluates a pair of answers on a 1–5 scale in two orders; an independent judge, Qwen4-35B-A3B, was added in the pilot |
+| Query embeddings | all-MiniLM-L6-v2 |
+| External baseline | RouteLLM (pre-trained BERT router) |
+| Data | OASST1, English queries, organized by dialogue trees |
 
-- **Teacher model**: Qwen 32B.
-- The teacher is used to generate:
-  - free-form responses,
-  - token-level logits or log-probabilities,
-  - supervision signals for student training,
-  - response-quality and routing-related features.
-
-### Students
-
-Two student configurations are considered in the project.
-
-#### 1. Soft KD + LoRA student
-
-- Base model: Qwen 1.5B with LoRA adapters.
-- Training objective:
-  - token-wise KL distillation with temperature scaling,
-  - supervised loss on reference answers.
-
-This student is part of the earlier distillation setup and is retained for comparison and baseline experimentation.
-
-#### 2. DistiLLM-2-style student
-
-- Compact Qwen-based student trained with a DISTILLM-2-style contrastive objective.
-- Main training components:
-  - **SKL** on teacher-generated outputs,
-  - **SRKL** on student-generated outputs,
-  - **CE** term for stabilization.
-
-Two versions of this student are used:
-
-- **student v1**
-  - The fixed distilled backbone used in Phase 1 routing experiments.
-
-- **student v2**
-  - An improved student obtained after distilling on hard-examples (teacher-beneficial after phase 1).
-  - Used in Phase 2 gain-aware routing experiments.
-
-In the routing experiments, the DistiLLM-2-style student is the main student because it provides the best balance between quality and informative routing features.
-
-### Dataset
-
-- **Dataset**: OASST1 with train / validation / test splits.
-- Reference answers from OASST1 are used for:
-  - response evaluation,
-  - student supervision,
-  - routing signals,
-  - teacher–student quality-gap estimation.
-
-### Feature sources
-
-The routing pipeline uses several families of features:
-
-- **Quality and difficulty features**
-  - response-level metrics,
-  - prompt descriptors,
-  - error-related signals.
-
-- **Uncertainty features**
-  - mean token entropy,
-  - maximum token entropy,
-  - first-token entropy,
-  - sequence negative log-likelihood.
-
-- **IRT-based difficulty**
-  - scalar or structured difficulty estimates computed from Item Response Theory models.
-
-- **Judge-based features**
-  - automatic response-quality assessments from an external LLM-as-a-judge pipeline for both teacher and student outputs.
+Sample sizes (total rows, of which eligible rows are suitable for evaluation): train 19,349 (15,317), val 2,358 (1,847), test 2,492 (1,975). Eligible lines are those where the labels are reliable and at least one model provides an acceptable response. Response quality $q$ is a judge’s evaluation normalized to the range 0–1; the difference $(q_T - q_S)$ indicates how much better the teacher is than the student. On average, the teacher performs better on 83.7% of queries.
 
 ## Routing Policies
 
-The repository includes four routing strategies for deciding whether a query should be answered by the student or escalated to the teacher.
+The approaches to sending a “teacher” request or providing a “student” response differ in terms of when and on what basis the decision is made.
 
-### Router A: hand-crafted feature classifier
+Features (router inputs):
 
-Binary classifier over manually constructed routing features, including:
+- B — 24 simple features of the query and dialogue history: length, text structure, and presence of history.
+- E — query embedding, i.e., a numerical representation of its meaning.
+- U — 11 features of the student’s uncertainty regarding the query itself: entropy, NLL, and perplexity.
+- SGO — 15 features of the student’s confidence in their own response: length, token probability logarithm statistics, proportion of low-probability tokens, and features indicating a response cut-off based on length or an empty response.
 
-- quality and difficulty indicators,
-- uncertainty statistics,
-- static prompt features such as length or prompt type.
+Approaches:
 
-This router serves as a supervised feature-based baseline.
+- Direct — a decision made before generation based on query characteristics. The query is sent to the teacher if the router’s score exceeds the threshold. Variants: logistic regression (estimates the probability that the teacher is needed) and Ridge regression (predicts the teacher’s gain $(q_T - q_S)$); feature sets BE (text and embedding) and BEU (the same plus uncertainty). This results in four models: LR-BE, LR-BEU, Ridge-BE, and Ridge-BEU.
+- Cascade — the student responds first, then the gate (a Ridge model based on query and SGO response features) predicts the teacher’s benefit and decides whether the teacher is needed. Cost-effective solutions reduce the number of teacher calls, but a student is always generated.
+- Hybrid — a fixed pre-router (LR-BE) immediately sends a portion of the requests (about 10%) to the teacher without generating a student; the rest follow the cascade scheme.
+- Options A and B for cascade and hybrid—mandatory escalation rule. In Option A, the request is forced to go to the teacher in the event of a student error, an empty response, insufficient confidence, or a response truncated due to a length limit; in Option B, the same applies, but without the length restriction.
+- Controls: “always student” and “always teacher” (lower and upper bounds), as well as “cascade” as an architectural control for “hybrid.”
+- External RouteLLM—a pre-trained BERT router that evaluates, based on the query text, the probability that a strong model is needed. The threshold is selected on the validation set to achieve the target proportion of “teacher” responses.
 
-### Router B: uncertainty-based logistic regression
+As a result, 37 frozen policies (20 direct, 8 hybrid, 9 cascade) and two controls are evaluated; thresholds are selected on the validation set before moving to the test set.
 
-Logistic regression over uncertainty features extracted from the student, such as:
+## What Each Policy Looks At
 
-- mean entropy,
-- max entropy,
-- first-token entropy,
-- sequence NLL.
-
-This router is intended as a transparent uncertainty-only baseline.
-
-### Router C: IRT-based router
-
-Difficulty-aware router based on Item Response Theory estimates.
-
-The core idea is:
-
-- higher-difficulty examples are more likely to be escalated to the teacher,
-- lower-difficulty examples are more likely to remain with the student.
-
-This router provides a more interpretable routing signal than uncertainty alone.
-
-### Router D: hybrid router
-
-Hybrid router that combines multiple signal families into one routing score, including:
-
-- classifier-derived features,
-- uncertainty features,
-- IRT-based difficulty,
-- judge-based quality signals.
-
-In Phase 1, Router D is used as the strongest static router. 
-In Phase 2, Router D is extended to a **gain-aware** version trained on teacher-over-student quality gain rather than only a binary routing label.
-
-## Gain-Aware Routing
-
-The main extension in the second stage is a shift from difficulty-only routing to **gain-aware routing**.
-
-For each query \(x\), the framework estimates:
-
-\[
-\Delta Q(x) = Q_T(x) - Q_S(x)
-\]
-
-where:
-
-- \(Q_T(x)\) is the estimated quality of the teacher output,
-- \(Q_S(x)\) is the estimated quality of the student output.
-
-The routing rule becomes:
-
-- send the query to the **teacher** if the expected gain is above a margin threshold,
-- keep the query with the **student** otherwise.
-
-This means that a difficult query is not automatically escalated; escalation happens only when the teacher is expected to provide a sufficiently larger benefit than the student.
-
-## Iterative Student Refresh
-
-A central idea of this project is that routing is not only a deployment-time controller, but also a way to identify where the student still needs improvement.
-
-The refresh cycle is organized as follows:
-
-1. Train or refresh the current student with the DistiLLM-2-style objective.
-2. Generate student outputs on the routing dataset.
-3. Compute quality metrics, uncertainty features, IRT difficulty, and judge-based scores.
-4. Estimate the teacher-over-student gain \(\Delta Q(x)\) for each query.
-5. Select high-gain teacher-beneficial examples.
-6. Add these examples to a targeted distillation buffer.
-7. Refresh the student on the augmented data.
-8. Recompute routing features and recalibrate Router D for the updated student.
-
-At the current stage, the repository reflects a **single refresh step** from student v1 to student v2, rather than a fully repeated multi-round loop.
+| Policy | What it considers | When it decides |
+|---|---|---|
+| Direct | Almost exclusively the embedding of the query; the text and uncertainty features of a student’s stable contribution do not provide any information (in Ridge-BEU, the uncertainty contribution is marginal) | Before generation |
+| Cascade and hybrid (gate) | On the query embedding and on student response features: confidence, adjusted for response length; query text features do not provide input | After the student’s response |
+| Variants A | Additionally on response length: exceeding the limit leads to forced escalation | After the student’s response |
+| Hybrid, pre-router | Based on query embedding (like direct) | Before generation |
+| RouteLLM | Based solely on query text (without dialogue history or student features) | Before generation |
 
 ## Repository Workflow
 
-A typical workflow in this repository is:
-
-1. Prepare OASST1 data.
-2. Generate teacher outputs and token-level statistics.
-3. Train the student model.
-4. Generate student outputs.
-5. Compute routing features.
-6. Train or calibrate routers.
-7. Evaluate routing quality and answer quality.
-8. Run the gain-aware refresh stage for student improvement.
-
-## Installation
-
-```bash
-git clone dynamic_routing_LLM
-python -m venv .venv
-source .venv/bin/activate  # or .venv\Scripts\activate on Windows
-pip install -r requirements.txt
-```
-
-Additional environment-specific dependencies may be required for:
-- access to the teacher model,
-- cluster execution,
-- judge-based scoring.
-
-## Data Preparation
-
-1. Download OASST1 and place it under the project data directory.
-2. Prepare train / validation / test splits.
-3. Run teacher inference to generate:
-   - teacher responses,
-   - token-level logits / log-probs,
-   - output files used in student training and routing feature extraction.
-
-```bash
-python scripts/01_generate_teacher_outputs.py \
-  --input_file data/raw/oasst1/train.csv \
-  --output_dir outputs/teacher_outputs \
-  --num_workers 10 \
-  --max_tokens 512 \
-  --temperature 0.7 \
-  --no_think
-
-python scripts/03_generate_teacher_logprobs.py \
-  --input_file data/raw/oasst1/train.csv \
-  --output_dir outputs/teacher_logprobs \
-  --num_workers 10 \
-  --max_tokens 512 \
-  --top_logprobs 10
-
-python scripts/04_generate_sgo_logprobs.py \
-  --input_file data/raw/oasst1/train.csv \
-  --output_dir outputs/sgo_logprobs \
-  --num_workers 5 \
-  --max_tokens 512 \
-  --top_logprobs 10 \
-  --no_think
-```
-
-4. Compute IRT-based difficulty estimates.
-
-```bash
-python scripts/routing/04_compute_irt.py \
-  --features_csv outputs/routing/features_er.csv \
-  --baseline_csv outputs/evaluation/baseline_detailed.csv \
-  --output_dir outputs/routing
-```
-
-5. Compute routing and response-level features.
-
-```bash
-python scripts/routing/01_generate_student_responses_er.py \
-  --lora_path outputs/distillm2_model5k \
-  --input_file data/raw/oasst1/trainer.csv \
-  --output_dir outputs/routing \
-  --batch_size 4 \
-  --device cuda:0
-
-python scripts/routing/02_compute_features_er.py \
-  --input_csv outputs/routing/student_responses_er.csv \
-  --output_dir outputs/routing \
-  --rouge_threshold 0.15 \
-  --bert_threshold 0.82 \
-  --device cuda:0
-```
-
-6. If used in the current experiment setup, compute judge-based scores for student and teacher outputs.
-
-```bash
-python scripts/routing/06b_compute_judge_scores.py \
-  --input_csv outputs/routing/features_er.csv \
-  --response_col student_response \
-  --output_csv outputs/routing/judge_scores_student.csv \
-  --batch_size 16
-
-python scripts/routing/06b_compute_judge_scores.py \
-  --input_csv outputs/routing/features_er.csv \
-  --response_col reply \
-  --output_csv outputs/routing/judge_scores_teacher.csv \
-  --batch_size 16
-```
-
-## Running Distillation Experiments
-
-### Train Soft KD + LoRA student
-
-```bash
-python distillation/train_soft_kd_lora.py \
-  --teacher_logprobs_file outputs/teacher_logprobs/teacher_logprobs_full.jsonl \
-  --output_dir outputs/distilled_softkd \
-  --max_samples 5000 \
-  --batch_size 4 \
-  --gradient_accumulation_steps 4 \
-  --num_epochs 3 \
-  --temperature 2.0 \
-  --top_k 10
-```
-
-Expected output:
-- trained LoRA checkpoints,
-- training logs,
-- evaluation artifacts.
-
-### Train DistiLLM-2-style student
-
-```bash
-python distillation/train_distillm2.py \
-  --teacher_logprobs_file outputs/teacher_logprobs/teacher_logprobs_full.jsonl \
-  --student_logprobs_file outputs/sgo_logprobs/sgo_logprobs_full.jsonl \
-  --output_dir outputs/distillm2_model5k \
-  --max_samples 5000 \
-  --batch_size 4 \
-  --gradient_accumulation_steps 4 \
-  --num_epochs 3
-```
-
-Expected output:
-- student checkpoints,
-- training logs,
-- generated outputs for subsequent routing experiments.
-
-### Refresh student to obtain student v2
-
-```bash
-python distillation/train_distillm2.py \
-  --teacher_logprobs_file outputs/teacher_logprobs/teacher_logprobs_full.jsonl \
-  --student_logprobs_file outputs/sgo_logprobs/sgo_logprobs_full.jsonl \
-  --output_dir outputs/distillm2_model_v2 \
-  --max_samples 2000 \
-  --batch_size 4 \
-  --gradient_accumulation_steps 4 \
-  --num_epochs 1 \
-  --beta_max 0.7 \
-  --beta_min 0.1 \
-  --alpha_ce 0.3
-```
-
-This stage should use:
-- the updated SKL/SRKL-based training setup,
-- teacher-beneficial or high-gain examples,
-- stabilization constraints used in the refined student v2 pipeline.[file:108]
-
-## Running Routing Experiments
-
-### Train / calibrate Router A
-
-```bash
-python scripts/routing/05_train_router_classifier.py \
-  --features_csv outputs/routing/features_er.csv \
-  --output_dir outputs/routing \
-  --model_name answerdotai/ModernBERT-base \
-  --num_epochs 3 \
-  --target_teacher_rate 0.3 \
-  --device cuda:0
-```
-
-### Train / calibrate Router B
-
-```bash
-python scripts/routing/06_calibrate_uncertainty_router.py \
-  --features_csv outputs/routing/features_er.csv \
-  --output_dir outputs/routing \
-  --target_teacher_rate 0.3
-```
-
-### Train / calibrate Router C
-
-```bash
-python scripts/routing/07_calibrate_irt_router.py \
-  --features_csv outputs/routing/features_er.csv \
-  --irt_csv outputs/routing/irt_difficulties_er.csv \
-  --output_dir outputs/routing \
-  --target_teacher_rate 0.3
-```
-
-### Train / calibrate Router D
-
-```bash
-python scripts/routing/07b_train_hybrid_router_margin.py \
-  --features_csv outputs/routing/features_er.csv \
-  --output_dir outputs/routing_distilled/router_v2_margin \
-  --target_teacher_rate 0.3 \
-  --margin_delta 0.25
-```
-
-### Evaluate routing quality
-
-```bash
-python scripts/routing/08_evaluate_routers.py \
-  --test_csv data/raw/oasst1/test.csv \
-  --student_responses_csv outputs/evaluation/distilled_detailed.csv \
-  --lora_path outputs/distillm2_model5k \
-  --routing_dir outputs/routing \
-  --output_dir outputs/routing \
-  --device cuda:0
-```
-
-Typical reported routing metrics include:
-
-- Routing Accuracy,
-- F1-score for the teacher class,
-- AUC-ROC,
-- Teacher Call Rate (TCR),
-- blended answer quality metrics such as ROUGE-1 / ROUGE-2 / ROUGE-L,
-- optionally BERTScore and judge-based metrics.
-
-## Running the Gain-Aware Phase
-
-The gain-aware stage extends Router D with an explicit teacher-over-student gain target.
-
-### Step 1. Estimate quality scores
-
-Compute quality estimates for teacher and student responses using:
-- ROUGE,
-- BERTScore,
-- judge-based scores, if available.
-
-```bash
-python scripts/routing/02_compute_features_er.py \
-  --input_csv outputs/evaluation/distilled_detailed.csv \
-  --output_dir outputs/evaluation \
-  --rouge_threshold 0.15 \
-  --bert_threshold 0.82 \
-  --device cuda:0
-```
-
-### Step 2. Build delta-margin targets
-
-Construct gain labels using:
-
-\[
-\Delta Q(x) = Q_T(x) - Q_S(x)
-\]
-
-and define the routing target using a margin threshold.
-
-```bash
-python scripts/routing/08c_evaluate_hybrid_margin.py \
-  --student_responses_csv outputs/evaluation/distillm2_v2_full/distilled_detailed.csv \
-  --routing_dir outputs/routing_distilled_v2/router_v2_margin \
-  --classifier_model_dir outputs/routing_distilled_v2/router_v2_margin/router_classifier/best_model \
-  --margin_delta 0.25 \
-  --max_samples 0 \
-  --output_suffix _margin_target
-```
-
-### Step 3. Train gain-aware Router D
-
-```bash
-python scripts/routing/07b_train_hybrid_router_margin.py \
-  --features_csv outputs/routing_distilled/features_er.csv \
-  --output_dir outputs/routing_distilled/router_v2_margin \
-  --margin_delta 0.25 \
-  --target_teacher_rate 0.3 \
-  --device cuda:0
-```
-
-### Step 4. Mine teacher-beneficial examples
-
-```bash
-python scripts/routing/09_select_hurd_examples.py \
-  --features_csv outputs/routing_distilled/features_er.csv \
-  --output_csv outputs/routing_distilled/teacher_beneficial_examples.csv \
-  --margin_delta 0.25
-```
-
-### Step 5. Refresh the student and recalibrate the router
-
-```bash
-python distillation/train_distillm2.py \
-  --teacher_logprobs_file outputs/teacher_logprobs/teacher_logprobs_full.jsonl \
-  --student_logprobs_file outputs/sgo_logprobs/sgo_logprobs_full.jsonl \
-  --output_dir outputs/distillm2_model_v2_refresh \
-  --max_samples 2000 \
-  --num_epochs 1 \
-  --beta_max 0.7 \
-  --alpha_ce 0.3
-
-python scripts/routing/07b_train_hybrid_router_margin.py \
-  --features_csv outputs/routing_distilled_v2/features_er.csv \
-  --output_dir outputs/routing_distilled_v2/router_v2_margin \
-  --margin_delta 0.25 \
-  --target_teacher_rate 0.3 \
-  --device cuda:0
-```
-
-## Experimental Structure
-
-### Phase 1
-
-- Fixed student: **student v1**.
-- Goal:
-  - compare Routers A–D,
-  - evaluate static routing under a quality–cost trade-off,
-  - identify the strongest router for low-budget deployment.
-
-### Phase 2
-
-- Updated student: **student v2**.
-- Goal:
-  - evaluate gain-aware Router D,
-  - validate the student refresh idea,
-  - test the transition from static routing to a self-refreshing pipeline.
-
-## Results
-
-The current repository reflects the following main conclusions:
-
-- Hybrid routing is the strongest static routing strategy in the completed first-stage experiments.
-- The refined student v2 is stronger than student v1 on reference-based quality metrics.
-- Gain-aware routing is a proof of concept for linking routing and student refresh, but the current implementation corresponds to a single refresh step rather than a fully repeated closed-loop pipeline.
+The test is run only after the policies have been frozen.
+
+1. Data: OASST1 filtering, broken down by dialogue trees — `data/processed/`.
+2. Generation of student and teacher responses — `data/generations/` (`configs/generation.yaml`, `configs/models.yaml`, `src/generation/`).
+3. Request features (B, E, U) and answer features — `data/features/` (`configs/features.yaml`, `configs/answer_features.yaml`).
+4. Two-level human labeling, with difficulty classes easy, medium, and hard — `data/labeled/weak_v1/` (`configs/weak_label_policy_v1.yaml`, `configs/labeling.yaml`).
+5. Training routers and threshold tuning on the validation set — `artifacts/router/` (`scripts/train_router_v1.py`).
+6. Canonical calculation of confidence features and verification of offline and online agreement — `artifacts/scoring_v3/`.
+7. Freezing policies, thresholds, and evaluation rules — `artifacts/freeze/`.
+8. One-time evaluation of frozen policies on the test set (offline replay) — `artifacts/test_replay/`.
+9. Live run of the student side, measuring cost and latency (including with teacher replacement) — `artifacts/benchmark_v3/`.
+10. External baselines (RouteLLM) — `scripts/baselines/`, `artifacts/baselines/`.
+11. Analysis: explainability, sensitivity to truncation, evaluation without a judge, selection mechanism — `artifacts/explainability/`, `artifacts/analysis/`.
+
+The URLs and model names for the teacher and judge are specified by environment variables (`TEACHER_URL`, `TEACHER_MODEL`, `JUDGE_URL`, `JUDGE_MODEL`). The `OPENAI_API_KEY` variable is used to import RouteLLM.
+
+## Experiment Structure
+
+| Experiment Group | Description | Summary of Results |
+|---|---|---|
+| Data and Label Preparation | Construct training sets, student and teacher responses, and quality labels from the judge | The teacher outperforms the model in 83.7% of queries (average difference 0.367); the teacher model was truncated due to a limit in 34.6% of eligible test requests |
+| Training and Router Selection | Compare classifiers and regressors; select thresholds based on val-set budgets | 37 policies were selected; uncertainty features barely improve classifier quality |
+| Feature Canonization and Parity | Correct the calculation of confidence features; ensure offline and online results match | After migration, the decisions of all 37 policies match exactly on 68,339 tests |
+| One-Time Evaluation on the Test Set | Test frozen policies without retraining | All 37 policies outperform random mixing; maximum of about 0.037 with a teacher ratio of 0.5 |
+| Router explainability | Determine which feature groups contribute to the performance gain | Direct routers work via embeddings; gate routers use embeddings and response confidence |
+| Analysis of hybrid and cascade | Where and why the policies perform better, and which cases they miss | The advantage is mainly between complexity classes; hybrid and cascade are nearly equal in quality |
+| Sensitivity to teacher truncation | Check how the teacher response length limit affects the results | Truncation underestimates the teacher’s advantage, but the policy order remains stable |
+| Cost and latency | Measure student-side time and total latency at different teacher speeds | Direct is no slower than the mixing line; cascade and hybrid are 1.8–5 s slower |
+| External baseline RouteLLM | Compare in terms of quality and latency | RouteLLM performs worse in terms of quality; its own latency is less than 0.6% |
+| Evaluation without a judge | Check whether metrics with a reference answer can replace the judge | Metrics show weak agreement with the judge and cannot distinguish the router from a length-based heuristic |
+| Live mode | Reproducibility and latency stability in real-world runs | Texts and solutions are 100% reproducible; speed varies by up to 1.55 times between processes |
+| Online Quality Pilot | Compare the quality of live responses with replays using two judges | Quality is 0.012–0.018 lower than the replays; the order of policies is preserved |
+
+## Key Results and Conclusions
+
+- Trained routers outperform random mixing (maximum of about 0.037 with a teacher weight of 0.5), but this represents only 15–29% of the potential gain: the teacher significantly outperforms the student in almost all cases.
+- The overall superiority of cascade and hybrid over direct has not been proven (only one out of 28 pairs was statistically significant). Hybrid and cascade differ in cost, not quality; hybrid is approximately 0.6 seconds faster.
+- Direct routers rely almost entirely on the query embedding; gate additionally uses the student’s confidence in the answer. The performance gain arises mainly because difficult queries are more often assigned to the teacher.
+- In terms of time, direct is no worse than the mixing line; cascade and hybrid are slower due to student generation. The reduction in teacher tokens (about 47% for direct_LR_BE at a ratio of 0.5) holds true at any teacher speed; the time gain depends on the teacher’s speed.
+- RouteLLM yields a gain of no more than 0.0118; 19 out of 37 policies perform significantly better than it (11 after Bonferroni correction), and none perform worse. Differences in total latency at equal quality are determined by server load.
+- Metrics without a judge do not replace the judge. Online quality on the pilot is 0.012–0.018 lower than replay, mainly due to truncated responses from the teacher replacement.
